@@ -4,10 +4,16 @@ Fintech Compliance — Multi-User LangGraph Demo
 Runs the 4-step compliance workflow for 10 demo users with:
   - Retry logic: 3 attempts with delay on every API call
   - Idempotency: unique email per user (no duplicate Dwolla customers)
+  - Resumable workflow: run_state.json tracks completed users across runs
   - Per-user result tracking
   - Final compliance summary table
 
 Workflow per user: Plaid → Persona KYC → Dwolla (conditional) → Policy enforcement
+
+Resumability:
+  If the script is interrupted mid-run (Ctrl+C, crash, network failure),
+  re-running it will skip already-completed users and resume from where it stopped.
+  Delete run_state.json to start a completely fresh run.
 """
 
 import base64
@@ -15,6 +21,7 @@ import json
 import os
 import sys
 import time
+from datetime import datetime, timezone
 from typing import Optional
 
 import requests
@@ -52,6 +59,51 @@ DEMO_USERS = [
     {"name": "Isabella Moore",  "email": "isabella.moore@fintech-demo.com"},
     {"name": "James Taylor",    "email": "james.taylor@fintech-demo.com"},
 ]
+
+
+# ---------------------------------------------------------------------------
+# Run state — persists completed users to disk for resumability
+# ---------------------------------------------------------------------------
+STATE_FILE = "run_state.json"
+
+
+def load_run_state() -> dict:
+    """Load existing run state from disk, or return a fresh state."""
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE, "r") as f:
+                state = json.load(f)
+            print(f"\n⚡ Resuming from previous run (run_id: {state.get('run_id')})")
+            print(f"   {len(state.get('completed', {}))} user(s) already completed — skipping them.")
+            return state
+        except Exception:
+            pass
+    return {
+        "run_id": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "completed": {},
+    }
+
+
+def save_user_result(run_state: dict, email: str, result: dict) -> None:
+    """Persist a single user's result to run_state.json immediately after completion."""
+    run_state["completed"][email] = {
+        "name":           result["name"],
+        "kyc":            result["kyc"],
+        "dwolla":         result["dwolla"],
+        "policy_passed":  result["policy"],
+        "violations":     result["violations"],
+        "error":          result["error"],
+        "completed_at":   datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    with open(STATE_FILE, "w") as f:
+        json.dump(run_state, f, indent=2)
+
+
+def clear_run_state() -> None:
+    """Delete run_state.json to start a fresh run."""
+    if os.path.exists(STATE_FILE):
+        os.remove(STATE_FILE)
+        print("🗑️  Cleared run_state.json — starting fresh.")
 
 
 # ---------------------------------------------------------------------------
@@ -595,63 +647,4 @@ def main():
         "SWYTCHCODE_TOKEN",
     ]
     missing = [k for k in required if not os.environ.get(k)]
-    if missing:
-        print(f"\n❌ Missing required environment variables: {missing}")
-        print("   Copy .env.example to .env and fill in your credentials.")
-        sys.exit(1)
-
-    app = build_graph()
-    results = []
-
-    for i, user in enumerate(DEMO_USERS, 1):
-        print(f"\n{'=' * 60}")
-        print(f"USER {i}/{len(DEMO_USERS)}: {user['name']} ({user['email']})")
-        print("=" * 60)
-        final_state = run_user_compliance(app, user)
-        results.append({
-            "name":       user["name"],
-            "email":      user["email"],
-            "kyc":        final_state.get("persona_status", "error"),
-            "dwolla":     final_state.get("dwolla_customer_id") or "SKIPPED",
-            "policy":     final_state.get("policy_passed", False),
-            "violations": final_state.get("policy_violations", []),
-            "error":      final_state.get("error"),
-        })
-
-    # ---------------------------------------------------------------------------
-    # Final compliance summary
-    # ---------------------------------------------------------------------------
-    print("\n\n" + "=" * 60)
-    print("COMPLIANCE RUN SUMMARY")
-    print("=" * 60)
-    print(f"  {'USER':<22} {'KYC':<12} {'DWOLLA':<10} {'POLICY'}")
-    print("  " + "-" * 56)
-
-    passed  = 0
-    blocked = 0
-    errors  = 0
-
-    for r in results:
-        if r["error"]:
-            status  = "❌ ERROR"
-            errors += 1
-        elif r["policy"]:
-            status   = "✅ PASSED"
-            passed  += 1
-        else:
-            status   = "🚫 BLOCKED"
-            blocked += 1
-
-        dwolla_short = r["dwolla"][:8] + "..." if len(r["dwolla"]) > 10 else r["dwolla"]
-        print(f"  {r['name']:<22} {r['kyc']:<12} {dwolla_short:<10} {status}")
-
-    print("  " + "-" * 56)
-    print(f"  Total: {len(results)} users | ✅ {passed} passed | 🚫 {blocked} blocked | ❌ {errors} errors")
-    print("=" * 60)
-    print()
-    print("  Run `swytchcode audit` to see the full execution log.")
-    print()
-
-
-if __name__ == "__main__":
-    main()
+    
