@@ -112,7 +112,7 @@ def exec_with_retry(canonical_id: str, params: dict, label: str) -> dict:
     last_result: dict = {}
     for attempt in range(1, MAX_RETRIES + 1):
         result = swytchcode_exec(canonical_id, params)
-        if not result.get("error"):
+        if not (result or {}).get("error"):
             return result
         if attempt < MAX_RETRIES:
             print(f"    ⚠️  [{label}] Attempt {attempt}/{MAX_RETRIES} failed — retrying in {RETRY_DELAY}s...")
